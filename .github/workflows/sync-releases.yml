@@ -1,0 +1,39 @@
+name: Sync Upstream Releases
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+
+      - name: Sync tags and releases from upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_REPO: huizai1993/-
+        run: |
+          git fetch https://github.com/$UPSTREAM_REPO.git --tags --force
+          git push origin --tags --force
+
+          gh api repos/$UPSTREAM_REPO/releases --paginate | jq -c '.[]' | while read -r rel; do
+            tag=$(echo "$rel" | jq -r '.tag_name')
+            if ! gh release view "$tag" >/dev/null 2>&1; then
+              name=$(echo "$rel" | jq -r '.name // empty')
+              body=$(echo "$rel" | jq -r '.body // ""')
+              prerelease=$(echo "$rel" | jq -r '.prerelease')
+              draft=$(echo "$rel" | jq -r '.draft')
+
+              args=(release create "$tag" --title "${name:-$tag}" --notes "$body")
+              [ "$prerelease" = "true" ] && args+=(--prerelease)
+              [ "$draft" = "true" ] && args+=(--draft)
+              gh "${args[@]}"
+            fi
+          done
