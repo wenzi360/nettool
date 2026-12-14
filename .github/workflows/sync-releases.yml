@@ -1,39 +1,81 @@
-name: Sync Upstream Releases
+name: Sync Release Assets
 
 on:
   schedule:
     - cron: '0 */6 * * *'
   workflow_dispatch:
+    inputs:
+      force_sync:
+        description: '即使当前仓库已存在该 Tag 的 Release，也强制覆盖同步'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 jobs:
-  sync:
+  sync-release:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout fork
-        uses: actions/checkout@v4
-
-      - name: Sync tags and releases from upstream
+      - name: Check latest upstream release
+        id: check_release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          UPSTREAM_REPO: huizai1993/-
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git fetch https://github.com/$UPSTREAM_REPO.git --tags --force
-          git push origin --tags --force
+          set -euo pipefail
 
-          gh api repos/$UPSTREAM_REPO/releases --paginate | jq -c '.[]' | while read -r rel; do
-            tag=$(echo "$rel" | jq -r '.tag_name')
-            if ! gh release view "$tag" >/dev/null 2>&1; then
-              name=$(echo "$rel" | jq -r '.name // empty')
-              body=$(echo "$rel" | jq -r '.body // ""')
-              prerelease=$(echo "$rel" | jq -r '.prerelease')
-              draft=$(echo "$rel" | jq -r '.draft')
+          UPSTREAM_REPO="huizai1993/-"
+          TARGET_REPO="${{ github.repository }}"
 
-              args=(release create "$tag" --title "${name:-$tag}" --notes "$body")
-              [ "$prerelease" = "true" ] && args+=(--prerelease)
-              [ "$draft" = "true" ] && args+=(--draft)
-              gh "${args[@]}"
-            fi
-          done
+          LATEST_TAG=$(gh release view --repo "$UPSTREAM_REPO" --json tagName -q '.tagName')
+          echo "上游最新版本 Tag: $LATEST_TAG"
+
+          if [ -z "$LATEST_TAG" ]; then
+            echo "未能获取上游 Release Tag"
+            exit 1
+          fi
+
+          if [ "${{ github.event.inputs.force_sync }}" == "true" ] || ! gh release view "$LATEST_TAG" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+            echo "should_sync=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "目标仓库已存在 $LATEST_TAG，跳过同步。"
+            echo "should_sync=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download and publish release assets
+        if: steps.check_release.outputs.should_sync == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.check_release.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_REPO="huizai1993/-"
+          TARGET_REPO="${{ github.repository }}"
+          WORK_DIR="$(mktemp -d)"
+
+          gh release download "$TAG" --repo "$UPSTREAM_REPO" --dir "$WORK_DIR/assets"
+          gh release view "$TAG" --repo "$UPSTREAM_REPO" --json body,name -q '{name: .name, body: .body}' > "$WORK_DIR/release.json"
+
+          RELEASE_TITLE=$(jq -r '.name // empty' "$WORK_DIR/release.json")
+          [ -z "$RELEASE_TITLE" ] && RELEASE_TITLE="$TAG"
+          jq -r '.body // ""' "$WORK_DIR/release.json" > "$WORK_DIR/notes.md"
+
+          gh release delete "$TAG" --repo "$TARGET_REPO" --yes 2>/dev/null || true
+
+          if ls -A "$WORK_DIR/assets" >/dev/null 2>&1; then
+            gh release create "$TAG" "$WORK_DIR/assets"/* \
+              --repo "$TARGET_REPO" \
+              --title "$RELEASE_TITLE" \
+              --notes-file "$WORK_DIR/notes.md"
+          else
+            gh release create "$TAG" \
+              --repo "$TARGET_REPO" \
+              --title "$RELEASE_TITLE" \
+              --notes-file "$WORK_DIR/notes.md"
+          fi
+
+          rm -rf "$WORK_DIR"
+          echo "✅ 已成功同步 $TAG 到 $TARGET_REPO"
